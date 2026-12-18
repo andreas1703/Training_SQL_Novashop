@@ -1,4 +1,3 @@
-
 CREATE TEMP TABLE orders_normalized AS
 SELECT DISTINCT
   TRIM(CAST(order_id AS STRING)) AS order_id,
@@ -17,35 +16,36 @@ SELECT DISTINCT
     SAFE.PARSE_DATE('%d.%m.%Y', TRIM(CAST(order_date AS STRING))),
     SAFE.PARSE_DATE('%m/%d/%Y', TRIM(CAST(order_date AS STRING))),
     SAFE.PARSE_DATE('%Y/%m/%d', TRIM(CAST(order_date AS STRING))),
-    SAFE.PARSE_DATE('%d %b %Y', TRIM(CAST(order_date AS STRING)))
+    SAFE.PARSE_DATE('%d %b %Y', TRIM(CAST(order_date AS STRING))),
+    SAFE.PARSE_DATE('%Y-%m-%d', SUBSTR(TRIM(CAST(order_date AS STRING)), 1, 10))
   ) AS order_date,
   COALESCE(
     SAFE.PARSE_DATE('%Y-%m-%d', TRIM(CAST(ship_date AS STRING))),
     SAFE.PARSE_DATE('%d.%m.%Y', TRIM(CAST(ship_date AS STRING))),
     SAFE.PARSE_DATE('%m/%d/%Y', TRIM(CAST(ship_date AS STRING))),
     SAFE.PARSE_DATE('%Y/%m/%d', TRIM(CAST(ship_date AS STRING))),
-    SAFE.PARSE_DATE('%d %b %Y', TRIM(CAST(ship_date AS STRING)))
+    SAFE.PARSE_DATE('%d %b %Y', TRIM(CAST(ship_date AS STRING))),
+    SAFE.PARSE_DATE('%Y-%m-%d', SUBSTR(TRIM(CAST(ship_date AS STRING)), 1, 10))
   ) AS raw_ship_date,
-  -- Парсинг quantity: слова, строки с единицами ("1 ks", "3 pcs"), отрицательные через ABS
-  ABS(
-    SAFE_CAST(
-      CASE
-        WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('one', '1') THEN '1'
-        WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('two', '2') THEN '2'
-        WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('three', '3') THEN '3'
-        WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('four', '4') THEN '4'
-        WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('five', '5') THEN '5'
-        ELSE REGEXP_EXTRACT(TRIM(CAST(quantity AS STRING)), r'-?\d+')
-      END AS INT64
-    )
-  ) AS quantity,
-  CAST(unit_price AS STRING) AS raw_unit_price,
+  -- Исходный знак количества (для сверки с total_amount и флага отрицательного quantity)
   SAFE_CAST(
-    REPLACE(
-      REGEXP_REPLACE(CAST(unit_price AS STRING), r'[^0-9,.-]', ''),
-      ',',
-      '.'
-    ) AS NUMERIC
+    CASE
+      WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('one', '1') THEN '1'
+      WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('two', '2') THEN '2'
+      WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('three', '3') THEN '3'
+      WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('four', '4') THEN '4'
+      WHEN LOWER(TRIM(CAST(quantity AS STRING))) IN ('five', '5') THEN '5'
+      ELSE REGEXP_EXTRACT(TRIM(CAST(quantity AS STRING)), r'-?\d+')
+    END AS INT64
+  ) AS raw_quantity,
+  CAST(unit_price AS STRING) AS raw_unit_price,
+  -- Парсинг цены: убираем пробелы-разделители тысяч и валюту; при наличии и ',' и '.' убираем ',' как разделитель тысяч
+  SAFE_CAST(
+    CASE
+      WHEN REGEXP_CONTAINS(REGEXP_REPLACE(CAST(unit_price AS STRING), r'[^0-9,.-]', ''), r',.*\.')
+        THEN REGEXP_REPLACE(REGEXP_REPLACE(CAST(unit_price AS STRING), r'[^0-9,.-]', ''), r',', '')
+      ELSE REPLACE(REGEXP_REPLACE(CAST(unit_price AS STRING), r'[^0-9,.-]', ''), ',', '.')
+    END AS NUMERIC
   ) AS parsed_unit_price,
   CASE
     WHEN discount IS NULL OR TRIM(CAST(discount AS STRING)) = '' THEN 0.0
@@ -59,11 +59,11 @@ SELECT DISTINCT
     )
   END AS discount,
   SAFE_CAST(
-    REPLACE(
-      REGEXP_REPLACE(CAST(total_amount AS STRING), r'[^0-9,.-]', ''),
-      ',',
-      '.'
-    ) AS NUMERIC
+    CASE
+      WHEN REGEXP_CONTAINS(REGEXP_REPLACE(CAST(total_amount AS STRING), r'[^0-9,.-]', ''), r',.*\.')
+        THEN REGEXP_REPLACE(REGEXP_REPLACE(CAST(total_amount AS STRING), r'[^0-9,.-]', ''), r',', '')
+      ELSE REPLACE(REGEXP_REPLACE(CAST(total_amount AS STRING), r'[^0-9,.-]', ''), ',', '.')
+    END AS NUMERIC
   ) AS raw_total_amount,
   CASE
     WHEN LOWER(TRIM(CAST(currency AS STRING))) IN ('czk', 'kč') THEN 'CZK'
@@ -77,7 +77,7 @@ SELECT DISTINCT
     WHEN LOWER(TRIM(CAST(status AS STRING))) IN ('cancelled', 'canceled', 'zrušeno') THEN 'cancelled'
     WHEN LOWER(TRIM(CAST(status AS STRING))) IN ('returned', 'vráceno') THEN 'returned'
     WHEN LOWER(TRIM(CAST(status AS STRING))) IN ('pending', 'new') THEN 'pending'
-    ELSE LOWER(TRIM(CAST(status AS STRING)))
+    ELSE 'unknown'
   END AS status,
   CASE
     WHEN payment_method IS NULL OR TRIM(CAST(payment_method AS STRING)) = '' THEN 'unknown'
@@ -85,16 +85,18 @@ SELECT DISTINCT
     WHEN LOWER(TRIM(CAST(payment_method AS STRING))) IN ('cod', 'cash on delivery', 'dobírka') THEN 'cod'
     WHEN LOWER(TRIM(CAST(payment_method AS STRING))) IN ('bank transfer', 'bank_transfer', 'převod') THEN 'bank_transfer'
     WHEN LOWER(TRIM(CAST(payment_method AS STRING))) = 'paypal' THEN 'paypal'
-    ELSE LOWER(TRIM(CAST(payment_method AS STRING)))
+    ELSE 'other'
   END AS payment_method
 FROM `project-5e968e62-dcff-4e19-80f.NovaShop.orders`;
 
 CREATE TEMP TABLE orders_dedup AS
 SELECT
-  * EXCEPT(rn_order)
+  * EXCEPT(rn_order, raw_quantity)
 FROM (
   SELECT
     *,
+    (raw_quantity < 0) AS negative_quantity_flag,
+    ABS(raw_quantity) AS quantity,
     ROW_NUMBER() OVER (
       PARTITION BY order_id
       ORDER BY
@@ -114,73 +116,61 @@ FROM (
 WHERE rn_order = 1;
 
 CREATE TEMP TABLE orders_enriched AS
+WITH base AS (
+  SELECT
+    o.order_id,
+    o.customer_id,
+    o.product_id,
+    o.order_date,
+    CASE
+      WHEN o.status = 'cancelled' THEN NULL
+      WHEN o.raw_ship_date IS NOT NULL AND o.order_date IS NOT NULL AND o.raw_ship_date < o.order_date THEN NULL
+      ELSE o.raw_ship_date
+    END AS ship_date,
+    (o.raw_ship_date IS NOT NULL AND o.order_date IS NOT NULL AND o.raw_ship_date < o.order_date) AS ship_date_before_order_flag,
+    o.quantity,
+    o.negative_quantity_flag,
+    (o.quantity > 100) AS quantity_outlier_flag,
+    CASE
+      WHEN o.parsed_unit_price IS NULL OR o.parsed_unit_price <= 0 THEN p.unit_price
+      WHEN p.unit_price IS NOT NULL
+           AND ABS(o.parsed_unit_price - p.unit_price * 100) < ABS(o.parsed_unit_price - p.unit_price)
+        THEN p.unit_price
+      ELSE o.parsed_unit_price
+    END AS unit_price,
+    o.discount,
+    o.raw_total_amount,
+    o.currency,
+    o.status,
+    o.payment_method,
+    (c.customer_id IS NULL) AS missing_customer_in_dim,
+    (p.product_id IS NULL) AS missing_product_in_dim
+  FROM orders_dedup AS o
+  LEFT JOIN `project-5e968e62-dcff-4e19-80f.NovaShop_silver.customers` AS c
+    ON o.customer_id = c.customer_id
+  LEFT JOIN `project-5e968e62-dcff-4e19-80f.NovaShop_silver.products` AS p
+    ON o.product_id = p.product_id
+)
 SELECT
-  o.order_id,
-  o.customer_id,
-  o.product_id,
-  o.order_date,
-  -- Дата отгрузки: NULL для отменённых и при ship_date < order_date
-  CASE
-    WHEN o.status = 'cancelled' THEN NULL
-    WHEN o.raw_ship_date IS NOT NULL AND o.order_date IS NOT NULL AND o.raw_ship_date < o.order_date THEN NULL
-    ELSE o.raw_ship_date
-  END AS ship_date,
-  (o.raw_ship_date IS NOT NULL AND o.order_date IS NOT NULL AND o.raw_ship_date < o.order_date) AS ship_date_before_order_flag,
-  o.quantity,
-  (o.quantity > 100) AS quantity_outlier_flag,
-  -- Цена: из справочника products, если пустая или отличается в ~100 раз
-  CASE
-    WHEN o.parsed_unit_price IS NULL OR o.parsed_unit_price <= 0 THEN p.unit_price
-    WHEN p.unit_price IS NOT NULL
-         AND ABS(o.parsed_unit_price - p.unit_price * 100) < ABS(o.parsed_unit_price - p.unit_price)
-      THEN p.unit_price
-    ELSE o.parsed_unit_price
-  END AS unit_price,
-  o.discount,
-  o.currency,
-  -- Пересчёт суммы в валюте заказа и в CZK
+  * EXCEPT(raw_total_amount),
   ROUND(
-    CAST(o.quantity AS NUMERIC)
-    * CASE
-        WHEN o.parsed_unit_price IS NULL OR o.parsed_unit_price <= 0 THEN p.unit_price
-        WHEN p.unit_price IS NOT NULL
-             AND ABS(o.parsed_unit_price - p.unit_price * 100) < ABS(o.parsed_unit_price - p.unit_price)
-          THEN p.unit_price
-        ELSE o.parsed_unit_price
-      END
-    * CAST(1 - o.discount AS NUMERIC),
+    CAST(quantity AS NUMERIC) * CAST(unit_price AS NUMERIC) * CAST(1 - discount AS NUMERIC),
     2
   ) AS calculated_total_amount,
   COALESCE(
-    o.raw_total_amount,
+    raw_total_amount,
     ROUND(
-      CAST(o.quantity AS NUMERIC)
-      * CASE
-          WHEN o.parsed_unit_price IS NULL OR o.parsed_unit_price <= 0 THEN p.unit_price
-          WHEN p.unit_price IS NOT NULL
-               AND ABS(o.parsed_unit_price - p.unit_price * 100) < ABS(o.parsed_unit_price - p.unit_price)
-            THEN p.unit_price
-          ELSE o.parsed_unit_price
-        END
-      * CAST(1 - o.discount AS NUMERIC),
+      CAST(quantity AS NUMERIC) * CAST(unit_price AS NUMERIC) * CAST(1 - discount AS NUMERIC),
       2
     )
   ) AS total_amount,
   CASE
-    WHEN o.raw_total_amount IS NOT NULL
-         AND p.unit_price IS NOT NULL
-         AND o.quantity IS NOT NULL
+    WHEN raw_total_amount IS NOT NULL
+         AND unit_price IS NOT NULL
+         AND quantity IS NOT NULL
          AND ABS(
-           o.raw_total_amount - ROUND(
-             CAST(o.quantity AS NUMERIC)
-             * CASE
-                 WHEN o.parsed_unit_price IS NULL OR o.parsed_unit_price <= 0 THEN p.unit_price
-                 WHEN p.unit_price IS NOT NULL
-                      AND ABS(o.parsed_unit_price - p.unit_price * 100) < ABS(o.parsed_unit_price - p.unit_price)
-                   THEN p.unit_price
-                 ELSE o.parsed_unit_price
-               END
-             * CAST(1 - o.discount AS NUMERIC),
+           raw_total_amount - ROUND(
+             CAST(quantity AS NUMERIC) * CAST(unit_price AS NUMERIC) * CAST(1 - discount AS NUMERIC),
              2
            )
          ) > 0.05
@@ -189,34 +179,19 @@ SELECT
   END AS total_amount_mismatch_flag,
   ROUND(
     COALESCE(
-      o.raw_total_amount,
-      CAST(o.quantity AS NUMERIC)
-      * CASE
-          WHEN o.parsed_unit_price IS NULL OR o.parsed_unit_price <= 0 THEN p.unit_price
-          WHEN p.unit_price IS NOT NULL
-               AND ABS(o.parsed_unit_price - p.unit_price * 100) < ABS(o.parsed_unit_price - p.unit_price)
-            THEN p.unit_price
-          ELSE o.parsed_unit_price
-        END
-      * CAST(1 - o.discount AS NUMERIC)
-    ) * CASE WHEN o.currency = 'EUR' THEN 25 ELSE 1 END,
+      raw_total_amount,
+      CAST(quantity AS NUMERIC) * CAST(unit_price AS NUMERIC) * CAST(1 - discount AS NUMERIC)
+    ) * CASE WHEN currency = 'EUR' THEN 25 ELSE 1 END,
     2
-  ) AS total_amount_czk,
-  o.status,
-  o.payment_method,
-  (c.customer_id IS NULL) AS missing_customer_in_dim,
-  (p.product_id IS NULL) AS missing_product_in_dim
-FROM orders_dedup AS o
-LEFT JOIN `project-5e968e62-dcff-4e19-80f.NovaShop_silver.customers` AS c
-  ON o.customer_id = c.customer_id
-LEFT JOIN `project-5e968e62-dcff-4e19-80f.NovaShop_silver.products` AS p
-  ON o.product_id = p.product_id;
+  ) AS total_amount_czk
+FROM base;
 
--- Отбракованные заказы (собираются за один проход без перезаписи)
-CREATE OR REPLACE TABLE `project-5e968e62-dcff-4e19-80f.NovaShop_silver.orders_incorrect` AS
+-- Отбракованные заказы (имя как в задании: rejected_orders)
+CREATE OR REPLACE TABLE `project-5e968e62-dcff-4e19-80f.NovaShop_silver.rejected_orders` AS
 SELECT
   * EXCEPT(
     ship_date_before_order_flag,
+    negative_quantity_flag,
     quantity_outlier_flag,
     calculated_total_amount,
     total_amount_mismatch_flag,
@@ -224,6 +199,8 @@ SELECT
     missing_customer_in_dim,
     missing_product_in_dim
   ),
+  total_amount_mismatch_flag,
+  quantity_outlier_flag,
   CASE
     WHEN customer_id = 'C9998' OR product_id = 'P041' OR COALESCE(unit_price, 0) = 0 THEN 'test_order'
     WHEN order_date IS NULL THEN 'invalid_or_missing_order_date'
@@ -250,7 +227,7 @@ WHERE customer_id = 'C9998'
    OR unit_price IS NULL
    OR unit_price <= 0;
 
--- Чистая таблица заказов в Silver
+-- Чистая таблица заказов в Silver (исключаем статусы вне целевых при необходимости — здесь оставлены валидные по ключам/датам/ценам)
 CREATE OR REPLACE TABLE `project-5e968e62-dcff-4e19-80f.NovaShop_silver.orders` AS
 SELECT
   * EXCEPT(missing_customer_in_dim, missing_product_in_dim)
