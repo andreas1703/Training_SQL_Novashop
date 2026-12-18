@@ -58,3 +58,6 @@ End-to-end data engineering and analytics project for **NovaShop** (Czech Republ
 ├── Orders.sql            # Combined Customers, Products, and Orders ETL pipeline
 └── README.md
 ```[cite: 11, 12, 13]
+<img width="1408" height="835" alt="image" src="https://github.com/user-attachments/assets/5191ec27-6733-4349-b23f-4bef58304fe0" />
+
+<img width="1332" height="760" alt="image" src="https://github.com/user-attachments/assets/4d0bdabf-846c-4617-a50a-c95390acc8ff" />
